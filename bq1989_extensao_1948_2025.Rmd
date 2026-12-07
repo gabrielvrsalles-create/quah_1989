@@ -1,0 +1,572 @@
+---
+title: "Blanchard e Quah (1989) com dados de 1948 a 2025"
+subtitle: "Extensão da replicação de The Dynamic Effects of Aggregate Demand and Supply Disturbances"
+author: "Gabriel Salles"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+params:
+  arquivo_pib: "dados/GDPC1.csv"           # CSV do FRED; se faltar, baixa do FRED
+  arquivo_des: "dados/LNS14000025.csv"     # CSV do FRED; se faltar, baixa do FRED
+  inicio: "1948Q2"                          # primeiro trimestre, como no artigo
+  fim: "2025Q4"                             # último trimestre
+  fim_sem_covid: "2019Q4"                   # corte para a amostra sem a pandemia
+  inicio_moderacao: "1984Q1"                # início da Grande Moderação
+  p: 8                                      # defasagens do VAR
+  horizonte: 40                             # trimestres das respostas a impulso
+  n_boot: 1000                              # repetições do bootstrap
+  semente: 1989
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.5)
+set.seed(params$semente)
+```
+
+# O que este documento faz
+
+Repete a análise da replicação original (`bq1989_replicacao.Rmd`) com dados atuais dos
+EUA de `r params$inicio` a `r params$fim`: o VAR(`r params$p`) em
+$X_t = (\Delta y_t, u_t)'$, a identificação de longo prazo, as respostas a impulso com
+bandas de bootstrap, a decomposição da variância (Tabelas 2 e 2A a 2C), a decomposição
+histórica com as recessões do NBER (Figuras 7 a 10) e os choques da Tabela 1.
+
+Depois, usa a amostra longa para quatro perguntas que o artigo não podia fazer:
+
+1. Os resultados de 1948–1987 se mantêm com os dados revisados de hoje?
+2. Como 2008–09 e 2020 aparecem na decomposição histórica?
+3. O que muda quando se excluem os trimestres da COVID (amostra até `r params$fim_sem_covid`)?
+4. Os resultados valem para o período da Grande Moderação (1984–2019)?
+
+A estimação usa só R base, com as mesmas funções da replicação original.
+
+# Dados
+
+## Séries e a troca do PNB pelo PIB
+
+| Variável | Artigo | Aqui | Código FRED |
+|---|---|---|---|
+| Produto | PNB real, dólares de 1982 | PIB real, dólares encadeados de 2017 | `GDPC1` |
+| Desemprego | taxa de homens com 20 anos ou mais, dessazonalizada | a mesma | `LNS14000025` (mensal, média trimestral) |
+
+**Por que PIB e não PNB.** Em 1991 o BEA passou a usar o PIB como medida principal do
+produto, e desde então todas as revisões abrangentes das contas nacionais (incluindo a
+troca dos pesos fixos pelos índices encadeados, em 1996) foram feitas pensando no PIB.
+O PNB real ainda é calculado, mas como item derivado das contas de renda, e não existe
+uma série de PNB nos conceitos de 1989 que chegue a 2025. Para os EUA a diferença entre
+os dois é a renda líquida de fatores do exterior, que fica em torno de 1% do PIB e varia
+pouco de um trimestre para outro, de modo que as taxas de crescimento quase coincidem.
+A identificação de Blanchard e Quah depende só da dinâmica do crescimento, então a troca
+não altera o argumento. Os dados também são de outra safra: deflatores encadeados e
+revisões posteriores mudam um pouco o crescimento trimestral mesmo dentro de 1948–1987,
+e a seção "Comparação com o artigo" mede quanto isso pesa.
+
+## Leitura
+
+O código lê os CSVs do FRED gravados em `dados/`. Se os arquivos não estiverem lá, tenta
+baixá-los do FRED.
+
+```{r leitura}
+ler_fred <- function(arquivo, id) {
+  if (!file.exists(arquivo))
+    arquivo <- paste0("https://fred.stlouisfed.org/graph/fredgraph.csv?id=", id)
+  x <- read.csv(arquivo, na.strings = c("", ".", "NA"))
+  data.frame(data = as.Date(x[[1]]), valor = suppressWarnings(as.numeric(x[[2]])))
+}
+trimestre <- function(d) paste0(format(d, "%Y"), "Q", (as.integer(format(d, "%m")) - 1) %/% 3 + 1)
+
+pib <- ler_fred(params$arquivo_pib, "GDPC1")
+des <- ler_fred(params$arquivo_des, "LNS14000025")
+
+# Desemprego: média dos meses de cada trimestre (meses sem dado são ignorados)
+des$tri <- trimestre(des$data)
+faltando <- des$tri[is.na(des$valor) & des$tri <= params$fim]
+des_t <- aggregate(valor ~ tri, des, mean, na.action = na.omit)
+n_meses <- aggregate(valor ~ tri, des, length, na.action = na.omit)
+
+pib$tri <- trimestre(pib$data)
+pib$lny <- 100 * log(pib$valor)              # 100 x log: diferenças em % por trimestre
+pib$dy  <- c(NA, diff(pib$lny))
+
+dados <- merge(pib[, c("tri", "lny", "dy")], setNames(des_t, c("tri", "u")), by = "tri")
+dados <- dados[dados$tri >= params$inicio & dados$tri <= params$fim, ]
+dados$tempo <- as.numeric(substr(dados$tri, 1, 4)) + (as.numeric(substr(dados$tri, 6, 6)) - 1) / 4
+stopifnot(!anyNA(dados$dy), !anyNA(dados$u))
+
+c(primeiro = dados$tri[1], ultimo = tail(dados$tri, 1), trimestres = nrow(dados))
+```
+
+```{r aviso_meses, echo = FALSE, results = "asis"}
+incompletos <- n_meses$tri[n_meses$valor < 3 & n_meses$tri %in% dados$tri]
+if (length(faltando))
+  cat("**Atenção:** o FRED não tem valor para", paste(format(des$data[is.na(des$valor) & des$tri <= params$fim], "%m/%Y"), collapse = ", "),
+      "(a paralisação do governo federal em outubro de 2025 impediu a coleta da pesquisa domiciliar).",
+      "A média de", paste(incompletos, collapse = ", "), "usa só os meses disponíveis.\n")
+if (tail(dados$tri, 1) < params$fim)
+  cat("\n**Atenção:** os dados terminam em", tail(dados$tri, 1), "e não em", params$fim, ".\n")
+```
+
+```{r grafico_dados, fig.height = 6}
+recessoes <- data.frame(
+  pico = c("1948Q4", "1953Q2", "1957Q3", "1960Q2", "1969Q4", "1973Q4", "1980Q1",
+           "1981Q3", "1990Q3", "2001Q1", "2007Q4", "2019Q4"),
+  vale = c("1949Q4", "1954Q2", "1958Q2", "1961Q1", "1970Q4", "1975Q1", "1980Q3",
+           "1982Q4", "1991Q1", "2001Q4", "2009Q2", "2020Q2"))
+em_anos <- function(tri) as.numeric(substr(tri, 1, 4)) + (as.numeric(substr(tri, 6, 6)) - 1) / 4
+nber <- function() {
+  u <- par("usr")
+  rect(em_anos(recessoes$pico), u[3], em_anos(recessoes$vale), u[4],
+       col = adjustcolor("grey60", 0.35), border = NA)
+}
+
+par(mfrow = c(2, 1), mar = c(3, 4, 2, 1))
+plot(dados$tempo, dados$dy, type = "n", xlab = "", ylab = "% ao trimestre",
+     main = "Crescimento do PIB real"); nber(); lines(dados$tempo, dados$dy)
+abline(h = 0, col = "grey40")
+plot(dados$tempo, dados$u, type = "n", xlab = "", ylab = "%",
+     main = "Desemprego de homens com 20 anos ou mais"); nber(); lines(dados$tempo, dados$u)
+```
+
+Faixas cinzas: recessões do NBER, do pico ao vale. O segundo trimestre de 2020
+(crescimento de cerca de −8% no trimestre e desemprego acima de 12%) e a recuperação
+logo em seguida são, de longe, as maiores observações da amostra.
+
+## Quebra e tendência: os quatro casos do artigo
+
+O artigo remove do crescimento médias diferentes antes e depois de 1973:4 e remove do
+desemprego uma tendência linear. As quatro combinações são os casos base, A, B e C.
+A função abaixo monta esses casos para qualquer subamostra: as médias de cada regime e a
+tendência são calculadas dentro da subamostra, como o artigo faz.
+
+```{r casos}
+preparar <- function(ini = params$inicio, fim = params$fim,
+                     quebras = "1973Q4", tendencia = TRUE) {
+  d <- dados[dados$tri >= ini & dados$tri <= fim, ]
+  quebras <- sort(quebras[quebras > d$tri[1] & quebras < tail(d$tri, 1)])
+  regime <- findInterval(seq_along(d$tri), match(quebras, d$tri), left.open = TRUE)
+  dy <- d$dy - ave(d$dy, regime)
+  tt <- seq_along(d$u)
+  u <- if (tendencia) resid(lm(d$u ~ tt)) else d$u - mean(d$u)
+  X <- cbind(dy = dy, u = as.numeric(u))
+  attr(X, "datas") <- d$tri
+  X
+}
+
+casos <- list(
+  base = preparar(quebras = "1973Q4",    tendencia = TRUE),
+  A    = preparar(quebras = character(0), tendencia = TRUE),
+  B    = preparar(quebras = "1973Q4",    tendencia = FALSE),
+  C    = preparar(quebras = character(0), tendencia = FALSE))
+
+antes <- dados$tri <= "1973Q4"
+round(c(media_ate_1973_aa = 4 * mean(dados$dy[antes]),
+        media_depois_aa   = 4 * mean(dados$dy[!antes]),
+        tendencia_u       = unname(coef(lm(dados$u ~ seq_along(dados$u)))[2])), 3)
+```
+
+No artigo, 1948–1987 dava 3,62% e 2,43% ao ano e uma tendência de 0,019 ponto por
+trimestre no desemprego. Com os dados de hoje, a média até 1973 sobe (as revisões das
+contas nacionais elevaram o crescimento medido do pós-guerra). A média depois de 1974
+fica perto da do artigo, porque os anos 90 compensam o crescimento mais lento depois de
+2006. A tendência do desemprego quase some: o desemprego de 2025 é parecido com o do
+fim dos anos 40, então nos 78 anos os casos base e B (e A e C) ficam próximos.
+
+## Raiz unitária
+
+```{r adf}
+adf <- function(x, tipo) {
+  t <- urca::ur.df(x, type = tipo, lags = 8, selectlags = "AIC")
+  c(estat = round(t@teststat[1], 2), crit_5pct = t@cval[1, "5pct"])
+}
+if (requireNamespace("urca", quietly = TRUE)) {
+  rbind(`dy (com constante)`        = adf(dados$dy, "drift"),
+        `u (com constante)`         = adf(dados$u,  "drift"),
+        `u (constante e tendência)` = adf(dados$u,  "trend"))
+}
+```
+
+A identificação exige $\Delta y$ e $u$ estacionários. A raiz unitária é rejeitada a 5%
+para o crescimento (com folga) e para o desemprego (com menos folga), com ou sem
+tendência, o que sustenta a hipótese de Blanchard e Quah na amostra longa.
+
+# Modelo
+
+Igual à replicação original. Forma reduzida
+$X_t = c + \sum_{i=1}^{p} \Phi_i X_{t-i} + v_t$, com $\operatorname{Var}(v_t) = \Omega$;
+forma estrutural $X_t = \sum_j A_j e_{t-j}$, com $e_t = (e^s_t, e^d_t)'$,
+$\operatorname{Var}(e_t) = I$ e $v_t = A_0 e_t$. Com $C(1) = (I - \sum_i \Phi_i)^{-1}$,
+
+$$
+A_0 = C(1)^{-1}\operatorname{chol}\!\big(C(1)\,\Omega\,C(1)'\big),
+$$
+
+o que torna $C(1)A_0$ triangular inferior: o choque de demanda não tem efeito de longo
+prazo sobre o nível do produto. Os sinais são normalizados para que os dois choques
+aumentem o produto.
+
+```{r funcoes}
+estimar_var <- function(X, p) {
+  T <- nrow(X); n <- ncol(X)
+  Y <- X[(p + 1):T, , drop = FALSE]
+  Z <- cbind(1, do.call(cbind, lapply(1:p, function(i) X[(p + 1 - i):(T - i), ])))
+  B <- solve(crossprod(Z), crossprod(Z, Y))
+  v <- Y - Z %*% B
+  Phi <- lapply(1:p, function(i) t(B[1 + (i - 1) * n + 1:n, ]))
+  list(B = B, Phi = Phi, c = B[1, ], resid = v,
+       Omega = crossprod(v) / (nrow(Y) - ncol(Z)), p = p, X = X)
+}
+
+media_movel <- function(Phi, H) {
+  n <- nrow(Phi[[1]]); p <- length(Phi)
+  C <- vector("list", H + 1); C[[1]] <- diag(n)
+  for (h in 1:H) {
+    C[[h + 1]] <- matrix(0, n, n)
+    for (i in 1:min(h, p)) C[[h + 1]] <- C[[h + 1]] + Phi[[i]] %*% C[[h + 1 - i]]
+  }
+  C
+}
+
+identificar_bq <- function(Phi, Omega) {
+  C1 <- solve(diag(nrow(Omega)) - Reduce(`+`, Phi))
+  A0 <- solve(C1) %*% t(chol(C1 %*% Omega %*% t(C1)))
+  if (A0[1, 2] < 0) A0[, 2] <- -A0[, 2]     # demanda aumenta o produto no impacto
+  dimnames(A0) <- list(c("dy", "u"), c("oferta", "demanda"))
+  A0
+}
+
+respostas <- function(Phi, A0, H) {
+  A <- lapply(media_movel(Phi, H), function(C) C %*% A0)
+  dy <- t(sapply(A, function(a) a[1, ]))
+  u  <- t(sapply(A, function(a) a[2, ]))
+  list(y = apply(dy, 2, cumsum), u = u)
+}
+
+horizontes <- c(1, 2, 3, 4, 8, 12, 40)
+fevd_demanda <- function(irf, hs = horizontes) {
+  parte <- function(m, k) 100 * sum(m[1:k, "demanda"]^2) / sum(m[1:k, ]^2)
+  data.frame(horizonte = hs,
+             produto    = sapply(hs, function(k) parte(irf$y, k)),
+             desemprego = sapply(hs, function(k) parte(irf$u, k)))
+}
+
+rodar <- function(X, p = params$p, H = params$horizonte) {
+  m  <- estimar_var(X, p)
+  A0 <- identificar_bq(m$Phi, m$Omega)
+  irf <- respostas(m$Phi, A0, H)
+  list(modelo = m, A0 = A0, irf = irf, fevd = fevd_demanda(irf), datas = attr(X, "datas"))
+}
+
+# Bootstrap: reamostra os resíduos do VAR (nota 9 do artigo); bandas assimétricas,
+# à distância da raiz do desvio quadrático médio em cada direção.
+simular <- function(m) {
+  X <- m$X; p <- m$p; T <- nrow(X)
+  v <- m$resid[sample(nrow(m$resid), replace = TRUE), ]
+  Xs <- X
+  for (t in (p + 1):T) {
+    Xs[t, ] <- m$c + v[t - p, ]
+    for (i in 1:p) Xs[t, ] <- Xs[t, ] + m$Phi[[i]] %*% Xs[t - i, ]
+  }
+  Xs
+}
+empilhar <- function(r) c(r$irf$y, r$irf$u, r$fevd$produto, r$fevd$desemprego)
+boot_caso <- function(r, B = params$n_boot) {
+  sorteios <- t(replicate(B, empilhar(rodar(simular(r$modelo)))))
+  ponto <- empilhar(r)
+  dev <- sweep(sorteios, 2, ponto)
+  rmse <- function(x) if (length(x)) sqrt(mean(x^2)) else 0
+  list(sup = ponto + apply(dev, 2, function(d) rmse(d[d > 0])),
+       inf = ponto - apply(dev, 2, function(d) rmse(d[d < 0])))
+}
+```
+
+# Estimação com a amostra completa
+
+Com dados a partir de `r params$inicio` e 8 defasagens, a amostra efetiva começa em
+`r casos$base |> attr("datas") |> (\(d) d[params$p + 1])()` e termina em `r params$fim`.
+
+```{r estimar}
+res <- lapply(casos, rodar)
+base <- res$base
+round(base$modelo$Omega, 4)
+round(base$A0, 4)
+C1 <- solve(diag(2) - Reduce(`+`, base$modelo$Phi))
+round(C1 %*% base$A0, 4)             # efeitos de longo prazo: zero em (1, 2)
+```
+
+```{r bootstrap}
+bs <- lapply(res, boot_caso)
+```
+
+# Respostas a impulso (Figuras 1 a 6)
+
+```{r figuras_irf, fig.height = 8}
+H <- params$horizonte; h <- 0:H
+idx <- list(y_of = 1:(H + 1), y_de = (H + 2):(2 * H + 2),
+            u_of = (2 * H + 3):(3 * H + 3), u_de = (3 * H + 4):(4 * H + 4))
+fatia <- function(b, i) lapply(b, function(x) x[i])
+
+par(mfrow = c(3, 2), mar = c(4, 4, 3, 1))
+lim <- range(unlist(base$irf))
+plot(h, base$irf$y[, "demanda"], type = "l", lwd = 2, ylim = lim,
+     xlab = "trimestres", ylab = "", main = "Fig. 1: resposta à demanda")
+lines(h, base$irf$u[, "demanda"], lty = 2, lwd = 2); abline(h = 0, col = "grey")
+legend("topright", c("produto", "desemprego"), lty = 1:2, bty = "n")
+plot(h, base$irf$y[, "oferta"], type = "l", lwd = 2, ylim = lim,
+     xlab = "trimestres", ylab = "", main = "Fig. 2: resposta à oferta")
+lines(h, base$irf$u[, "oferta"], lty = 2, lwd = 2); abline(h = 0, col = "grey")
+
+painel <- function(ponto, b, titulo) {
+  plot(h, ponto, type = "l", lwd = 2, ylim = range(b, ponto), xlab = "trimestres",
+       ylab = "", main = titulo)
+  lines(h, b$sup, lty = 3); lines(h, b$inf, lty = 3); abline(h = 0, col = "grey")
+}
+painel(base$irf$y[, "demanda"], fatia(bs$base, idx$y_de), "Fig. 3: produto, demanda")
+painel(base$irf$y[, "oferta"],  fatia(bs$base, idx$y_of), "Fig. 4: produto, oferta")
+painel(base$irf$u[, "demanda"], fatia(bs$base, idx$u_de), "Fig. 5: desemprego, demanda")
+painel(base$irf$u[, "oferta"],  fatia(bs$base, idx$u_of), "Fig. 6: desemprego, oferta")
+```
+
+```{r resumo_irf}
+resumo_irf <- function(r) {
+  i <- r$irf
+  round(c(pico_y_demanda = which.max(i$y[, "demanda"]) - 1,
+          pico_y_oferta  = which.max(i$y[, "oferta"]) - 1,
+          pico_sobre_impacto_oferta = unname(max(i$y[, "oferta"]) / i$y[1, "oferta"]),
+          u_impacto_oferta = unname(i$u[1, "oferta"]),
+          okun_demanda = -max(i$y[, "demanda"]) / min(i$u[, "demanda"]),
+          okun_oferta  = -max(i$y[, "oferta"]) / min(i$u[, "oferta"])), 2)
+}
+resumo_irf(base)
+```
+
+# Decomposição da variância (Tabelas 2, 2A, 2B e 2C)
+
+Percentual da variância do erro de previsão devido à demanda, com as bandas do bootstrap
+entre parênteses e os números publicados (1950–1987) ao lado.
+
+```{r tabelas_fevd}
+artigo <- list(
+  base = list(y = c(99.0, 99.6, 99.0, 97.9, 81.7, 67.6, 39.3),
+              u = c(51.9, 63.9, 73.8, 80.2, 87.3, 86.2, 85.6)),
+  A    = list(y = c(83.8, 87.5, 83.4, 78.9, 52.5, 37.8, 18.7),
+              u = c(79.7, 88.2, 93.5, 95.7, 88.9, 79.7, 75.9)),
+  B    = list(y = c(99.3, 99.7, 99.4, 98.6, 86.3, 75.5, 50.4),
+              u = c(50.7, 63.2, 73.4, 80.0, 88.4, 88.9, 90.0)),
+  C    = list(y = c(45.2, 50.2, 44.2, 38.9, 19.6, 12.9, 5.2),
+              u = c(99.8, 98.3, 92.7, 85.9, 60.5, 47.6, 40.5)))
+titulos <- c(base = "Tabela 2: quebra no crescimento em 1973/74; tendência removida do desemprego",
+             A = "Tabela 2A: sem quebra; tendência removida do desemprego",
+             B = "Tabela 2B: quebra no crescimento; desemprego sem remover tendência",
+             C = "Tabela 2C: sem quebra; desemprego sem remover tendência")
+
+nh <- length(horizontes); ini <- 4 * (H + 1)
+tabela_fevd <- function(r, b, art, titulo) {
+  faixa <- function(j) sprintf("(%.1f, %.1f)", b$inf[ini + j], b$sup[ini + j])
+  knitr::kable(data.frame(
+    horizonte = r$fevd$horizonte,
+    produto = round(r$fevd$produto, 1), banda_y = faixa(1:nh), artigo_y = art$y,
+    desemprego = round(r$fevd$desemprego, 1), banda_u = faixa(nh + 1:nh), artigo_u = art$u),
+    caption = titulo)
+}
+for (k in names(res)) print(tabela_fevd(res[[k]], bs[[k]], artigo[[k]], titulos[k]))
+```
+
+**Leitura.** Com 1948–2025, a demanda explica muito menos da variância do produto do
+que no artigo: cerca de `r round(res$base$fevd$produto[1])`% no impacto e
+`r round(res$base$fevd$produto[7])`% em 10 anos, contra 99% e 39%. Já o desemprego fica
+ainda mais dominado pela demanda desde o primeiro trimestre
+(`r round(res$base$fevd$desemprego[1])`%, contra 52%). As bandas são largas, mas a
+banda do produto no horizonte de 1 ano não inclui o número do artigo. A seção
+"Comparação com o artigo" mostra que essa mudança vem do período depois de 1987 e não
+da safra dos dados.
+
+# Decomposição histórica (Figuras 7 a 10) e Tabela 1
+
+Choques estruturais $e_t = A_0^{-1} v_t$. O componente de demanda de cada série é o
+caminho que ela teria só com os choques de demanda. Ao contrário dos dados do artigo
+usados na replicação original, aqui temos o nível do PIB, então as Figuras 7 e 9 mostram
+o log do PIB e a taxa de desemprego em nível, como no artigo.
+
+```{r funcoes_historica}
+choques <- function(r) {
+  e <- t(solve(r$A0) %*% t(r$modelo$resid))
+  colnames(e) <- c("oferta", "demanda")
+  rownames(e) <- r$datas[(r$modelo$p + 1):length(r$datas)]
+  e
+}
+historica <- function(r) {
+  e <- choques(r); N <- nrow(e)
+  A <- lapply(media_movel(r$modelo$Phi, N - 1), function(C) C %*% r$A0)
+  comp <- function(ch, linha) {
+    a <- sapply(A, function(x) x[linha, ch])
+    sapply(1:N, function(t) sum(a[1:t] * e[t:1, ch]))
+  }
+  tri <- rownames(e)
+  d <- dados[match(tri, dados$tri), ]
+  data.frame(tri = tri, tempo = d$tempo, lny = d$lny, u = d$u,
+             y_dem = cumsum(comp("demanda", 1)), u_dem = comp("demanda", 2),
+             y_ofe = cumsum(comp("oferta", 1)),  u_ofe = comp("oferta", 2))
+}
+```
+
+```{r historica, fig.height = 8}
+hd <- historica(base)
+par(mfrow = c(4, 1), mar = c(2.5, 4, 2.5, 1))
+plot(hd$tempo, hd$lny, type = "n", xlab = "", ylab = "100 x log",
+     main = "Fig. 7: log do PIB (cinza) e PIB sem os choques de demanda (preto)")
+nber(); lines(hd$tempo, hd$lny, col = "grey50"); lines(hd$tempo, hd$lny - hd$y_dem, lwd = 1.5)
+plot(hd$tempo, hd$y_dem, type = "n", xlab = "", ylab = "% do PIB",
+     main = "Fig. 8: flutuações do produto devidas à demanda"); nber()
+lines(hd$tempo, hd$y_dem, lwd = 1.5); abline(h = 0)
+plot(hd$tempo, hd$u, type = "n", xlab = "", ylab = "%",
+     main = "Fig. 9: desemprego (cinza) e desemprego sem os choques de demanda (preto)")
+nber(); lines(hd$tempo, hd$u, col = "grey50"); lines(hd$tempo, hd$u - hd$u_dem, lwd = 1.5)
+plot(hd$tempo, hd$u_dem, type = "n", xlab = "", ylab = "pontos percentuais",
+     main = "Fig. 10: flutuações do desemprego devidas à demanda"); nber()
+lines(hd$tempo, hd$u_dem, lwd = 1.5); abline(h = 0)
+```
+
+## As recessões, uma por uma
+
+Para cada recessão do NBER, a variação do produto e do desemprego do pico ao vale e a
+parte dela atribuída aos choques de demanda e de oferta. Como o componente determinístico
+(médias e tendência) também se move, as duas partes não somam exatamente o total.
+
+```{r recessoes}
+por_recessao <- function(hd) {
+  do.call(rbind, lapply(seq_len(nrow(recessoes)), function(i) {
+    a <- match(recessoes$pico[i], hd$tri); b <- match(recessoes$vale[i], hd$tri)
+    if (is.na(a) || is.na(b)) return(NULL)
+    dif <- function(x) x[b] - x[a]
+    data.frame(recessao = paste(recessoes$pico[i], "a", recessoes$vale[i]),
+               y_total = dif(hd$lny), y_demanda = dif(hd$y_dem), y_oferta = dif(hd$y_ofe),
+               u_total = dif(hd$u), u_demanda = dif(hd$u_dem), u_oferta = dif(hd$u_ofe))
+  }))
+}
+knitr::kable(por_recessao(hd), digits = 1,
+             caption = "Variação do pico ao vale: produto em % (100 x log) e desemprego em pontos")
+```
+
+**Leitura.** As recessões de 1953–54 e de 1973–75 aparecem com a oferta pesando tanto
+ou mais que a demanda na queda do produto (a segunda é a do choque do petróleo, como no
+artigo). Nas demais, e sobretudo em 1981–82, 2007–09 e 2020, a queda é atribuída
+principalmente à demanda, e o aumento do desemprego é quase todo de demanda.
+
+## Tabela 1 e os choques de 2008–09 e 2020
+
+```{r tabela1}
+e <- choques(base)
+trims <- c("1973Q3", "1973Q4", "1974Q1", "1974Q2", "1974Q3", "1974Q4", "1975Q1",
+           "1979Q1", "1979Q2", "1979Q3", "1979Q4", "1980Q1", "1980Q2")
+art_d <- c(-0.8, 0.3, -0.7, 0.5, -1.8, -0.7, -1.5, -0.5, -0.4, 0.7, -0.8, 0.2, -3.2)
+art_s <- c(-1.9, -0.4, -0.0, -1.5, -1.0, 1.1, 2.8, -0.3, -1.7, 0.6, 0.2, 2.0, 1.9)
+knitr::kable(data.frame(trimestre = trims,
+                        demanda = round(e[trims, "demanda"], 1), artigo_demanda = art_d,
+                        oferta  = round(e[trims, "oferta"], 1),  artigo_oferta = art_s),
+             caption = "Tabela 1: choques de demanda e oferta (desvio-padrão = 1), amostra completa")
+
+novos <- c(paste0("2008Q", 1:4), paste0("2009Q", 1:4), paste0("2020Q", 1:4), paste0("2021Q", 1:2))
+knitr::kable(round(e[novos, ], 1),
+             caption = "Choques na Grande Recessão e na pandemia (desvio-padrão = 1)")
+```
+
+# Comparação com o artigo: a mesma amostra com os dados de hoje
+
+Antes de interpretar a amostra longa, vale isolar o efeito da safra dos dados. Abaixo,
+o caso base estimado em quatro amostras: 1948–1987 com os dados atuais (o que muda é só
+a safra e a troca de PNB por PIB), 1948–2019 (sem a pandemia), 1948–2025 (tudo) e
+1984–2019 (Grande Moderação, sem a pandemia; não contém a quebra de 1973/74, então o
+crescimento entra com uma só média).
+
+```{r subamostras}
+amostras <- list(
+  `1948-1987`         = preparar(fim = "1987Q4"),
+  `1948-2019`         = preparar(fim = params$fim_sem_covid),
+  `1948-2025`         = casos$base,
+  `1984-2019`         = preparar(ini = params$inicio_moderacao, fim = params$fim_sem_covid))
+res_am <- lapply(amostras, rodar)
+
+fevd_comp <- function(var, art) {
+  cbind(horizonte = horizontes, artigo = art,
+        sapply(res_am, function(r) round(r$fevd[[var]], 1)))
+}
+knitr::kable(fevd_comp("produto", artigo$base$y),
+             caption = "% da variância do produto devida à demanda, caso base")
+knitr::kable(fevd_comp("desemprego", artigo$base$u),
+             caption = "% da variância do desemprego devida à demanda, caso base")
+knitr::kable(t(sapply(res_am, resumo_irf)), caption = "Resumo das respostas a impulso")
+```
+
+**Leitura.**
+
+* **1948–1987 com os dados de hoje** reproduz o artigo de perto: a demanda explica mais
+  de 95% do produto no primeiro ano e cerca de 60% em 10 anos (39% no artigo), e a parte
+  da demanda no desemprego sobe de 66% para 93% (52% e 86% no artigo). A troca de PNB
+  por PIB e as revisões não mudam as conclusões.
+* **1948–2019**: acrescentar 1988–2019 muda bastante a decomposição do produto. No curto
+  prazo a demanda passa a explicar menos da metade da variância, e em 10 anos só 12%. O
+  desemprego continua sendo quase todo demanda.
+* **1948–2025**: incluir a pandemia volta a elevar a parte da demanda no produto no
+  curto prazo (de 38% para 80% no primeiro trimestre). Dois trimestres mudam a tabela,
+  o que mostra o peso dos outliers de 2020 em MQO.
+* **1984–2019**: a demanda praticamente não explica o produto em nenhum horizonte e
+  explica bem menos do desemprego. Nessa amostra o choque de demanda identificado mexe
+  quase só no desemprego. Isso é sinal de identificação fraca: quando a volatilidade
+  cai e a lei de Okun muda, a restrição de longo prazo, sozinha, tem pouca informação
+  para separar os choques (a crítica de Faust e Leeper, 1997, às restrições de longo
+  prazo em amostras finitas). Esse resultado deve ser lido com cautela.
+
+```{r irf_subamostras, fig.height = 6.5}
+cores <- c("black", "#1b9e77", "#d95f02", "#7570b3")
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+for (v in c("y", "u")) for (ch in c("demanda", "oferta")) {
+  m <- sapply(res_am, function(r) r$irf[[v]][, ch])
+  matplot(h, m, type = "l", lty = 1, lwd = 2, col = cores, xlab = "trimestres", ylab = "",
+          main = paste(ifelse(v == "y", "Produto", "Desemprego"), "após choque de", ch))
+  abline(h = 0, col = "grey")
+}
+legend("bottomright", names(res_am), col = cores, lwd = 2, bty = "n", cex = 0.8)
+```
+
+```{r boot_sem_covid}
+bs_sem_covid <- boot_caso(res_am$`1948-2019`)
+```
+
+```{r tabela_sem_covid}
+print(tabela_fevd(res_am$`1948-2019`, bs_sem_covid, artigo$base,
+                  "Tabela 2 para 1948–2019 (sem a pandemia), com bandas do bootstrap"))
+```
+
+# Conclusões
+
+```{r numeros_conclusao, include = FALSE}
+f <- function(nome, var, k) round(res_am[[nome]]$fevd[[var]][horizontes == k], 0)
+```
+
+* **Safra dos dados.** Com 1948–1987 e os dados de hoje, a demanda explica
+  `r f("1948-1987", "produto", 4)`% da variância do produto em 4 trimestres e
+  `r f("1948-1987", "produto", 40)`% em 40 (no artigo, 97,9% e 39,3%). A troca de PNB
+  por PIB e as revisões não mudam as conclusões do artigo.
+* **Amostra longa.** De 1948 a 2019, os números caem para
+  `r f("1948-2019", "produto", 4)`% e `r f("1948-2019", "produto", 40)`%: com os dados
+  depois de 1987, a oferta passa a explicar a maior parte das flutuações do produto
+  mesmo no curto prazo. O desemprego continua sendo sobretudo demanda.
+* **Pandemia.** Com 2020–2025, os números ficam em `r f("1948-2025", "produto", 4)`% e
+  `r f("1948-2025", "produto", 40)`%. Os dois trimestres extremos de 2020 mexem bastante
+  no curto prazo, e o modelo lê a queda de 2020 como choque de demanda, com um choque de
+  oferta positivo pouco plausível. A amostra até 2019 é a referência.
+* **Grande Recessão.** 2007–09 aparece como recessão de demanda, tanto no produto quanto
+  no desemprego.
+* **Grande Moderação.** Em 1984–2019 a demanda explica
+  `r f("1984-2019", "produto", 4)`% do produto em 4 trimestres, um sinal de que a
+  identificação de longo prazo fica fraca nessa subamostra.
+
+# Ambiente
+
+```{r sessao}
+sessionInfo()
+```

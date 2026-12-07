@@ -1,0 +1,398 @@
+---
+title: "Replicação de Blanchard e Quah (1989)"
+subtitle: "The Dynamic Effects of Aggregate Demand and Supply Disturbances, AER 79(4)"
+author: "Gabriel Salles"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+params:
+  fonte_dados: "original"   # "original" (dados do artigo) ou "fred" (safra atual do FRED)
+  p: 8                      # defasagens do VAR
+  horizonte: 40             # trimestres das respostas a impulso
+  n_boot: 1000              # repetições do bootstrap
+  semente: 1989
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.5)
+set.seed(params$semente)
+```
+
+# Ideia em uma frase
+
+Um VAR em $X_t = (\Delta y_t, u_t)'$ (crescimento do PNB e desemprego) é identificado
+supondo que **o choque de demanda não tem efeito de longo prazo sobre o nível do PNB**.
+Nenhum choque afeta o desemprego no longo prazo, porque $u_t$ é estacionário.
+
+O código usa apenas R base para a estimação, para deixar cada passo visível.
+O pacote `vars` (função `BQ()`) é usado no fim só como conferência.
+
+# Dados
+
+## Fonte
+
+* `fonte_dados = "original"`: arquivo `bq1989_dados.csv`, a série usada no artigo
+  (1948:2 a 1987:4), distribuída com a replicação do VAR Toolbox de Cesa-Bianchi
+  (`Replic/BQ1989/BQ1989_Data.xlsx`). Ela já vem tratada como no caso base:
+  crescimento do PNB real em % ao trimestre, com médias diferentes antes e depois de
+  1973:4 removidas, e desemprego de homens com 20 anos ou mais, sem tendência linear.
+* `fonte_dados = "fred"`: baixa a safra atual do FRED: PIB real (`GDPC1`) e taxa de
+  desemprego de homens com 20 anos ou mais (`LNS14000025`, mensal, média trimestral).
+  O artigo usa PNB; o FRED publica o PNB real como `GNPC96`, que pode ser trocado abaixo.
+
+```{r dados}
+inicio <- c(1948, 2); fim <- c(1987, 4)
+
+if (params$fonte_dados == "original") {
+  d <- read.csv("bq1989_dados.csv")
+  # O arquivo traz o caso base. Para montar os casos A, B e C, devolvemos às séries
+  # a quebra de médias e a tendência que o artigo informa ter removido (seção III):
+  # crescimento médio de 3,62% a.a. até 1973:4 e 2,43% a.a. depois;
+  # tendência do desemprego de 0,019 ponto por trimestre.
+  antes <- d$trimestre <= "1973Q4"
+  dy_bruto <- d$dy + ifelse(antes, 3.62, 2.43) / 4
+  u_bruto  <- d$u + 0.019 * seq_along(d$u)
+  datas    <- d$trimestre
+} else {
+  ler_fred <- function(id) {
+    x <- read.csv(paste0("https://fred.stlouisfed.org/graph/fredgraph.csv?id=", id))
+    data.frame(data = as.Date(x[[1]]), valor = as.numeric(x[[2]]))
+  }
+  pib <- ler_fred("GDPC1")                       # ou "GNPC96" para o PNB
+  des <- ler_fred("LNS14000025")
+  des$tri <- paste0(format(des$data, "%Y"), "Q", (as.integer(format(des$data, "%m")) - 1) %/% 3 + 1)
+  des_t <- aggregate(valor ~ tri, des, mean)
+  pib$tri <- paste0(format(pib$data, "%Y"), "Q", (as.integer(format(pib$data, "%m")) - 1) %/% 3 + 1)
+  pib$dy  <- c(NA, 100 * diff(log(pib$valor)))
+  base    <- merge(pib[, c("tri", "dy")], des_t, by = "tri")
+  base    <- base[base$tri >= "1948Q2" & base$tri <= "1987Q4", ]
+  dy_bruto <- base$dy; u_bruto <- base$valor; datas <- base$tri
+}
+
+plot(ts(cbind(`Crescimento do PNB (% tri)` = dy_bruto, `Desemprego (%)` = u_bruto),
+        start = inicio, frequency = 4), main = "Séries sem tratamento")
+```
+
+## Quebra e tendência: os quatro casos do artigo
+
+```{r casos}
+montar_caso <- function(quebra, tendencia) {
+  antes <- datas <= "1973Q4"
+  dy <- if (quebra) dy_bruto - ave(dy_bruto, antes) else dy_bruto - mean(dy_bruto)
+  tt <- seq_along(u_bruto)
+  u  <- if (tendencia) resid(lm(u_bruto ~ tt)) else u_bruto - mean(u_bruto)
+  cbind(dy = dy, u = as.numeric(u))
+}
+
+casos <- list(
+  base = montar_caso(quebra = TRUE,  tendencia = TRUE),
+  A    = montar_caso(quebra = FALSE, tendencia = TRUE),
+  B    = montar_caso(quebra = TRUE,  tendencia = FALSE),
+  C    = montar_caso(quebra = FALSE, tendencia = FALSE)
+)
+
+# Confere os números da seção III
+antes <- datas <= "1973Q4"
+c(media_ate_1973_aa = 4 * mean(dy_bruto[antes]),
+  media_depois_aa   = 4 * mean(dy_bruto[!antes]),
+  tendencia_u       = unname(coef(lm(u_bruto ~ seq_along(u_bruto)))[2]))
+```
+
+## Raiz unitária
+
+A identificação exige que $\Delta y$ e $u$ sejam estacionários.
+
+```{r adf}
+if (requireNamespace("urca", quietly = TRUE)) {
+  adf <- function(x, tipo) {
+    t <- urca::ur.df(x, type = tipo, lags = 8, selectlags = "AIC")
+    c(estat = round(t@teststat[1], 2), crit_5pct = t@cval[1, "5pct"])
+  }
+  rbind(`dy (com constante)`        = adf(dy_bruto, "drift"),
+        `u (com constante)`         = adf(u_bruto,  "drift"),
+        `u (constante e tendência)` = adf(u_bruto,  "trend"))
+}
+```
+
+# Modelo
+
+**Forma reduzida.** $X_t = c + \sum_{i=1}^{p} \Phi_i X_{t-i} + v_t$, com
+$\operatorname{Var}(v_t)=\Omega$, e sua média móvel $X_t = \sum_j C_j v_{t-j}$.
+
+**Forma estrutural.** $X_t = \sum_j A_j e_{t-j}$, com $e_t = (e^s_t, e^d_t)'$,
+$\operatorname{Var}(e_t) = I$, $v_t = A_0 e_t$ e $A_j = C_j A_0$.
+
+**Identificação.** $A_0 A_0' = \Omega$ dá 3 equações para 4 incógnitas. A quarta é
+de longo prazo. Seja $C(1) = \sum_j C_j = (I - \sum_i \Phi_i)^{-1}$; a matriz de efeitos
+acumulados é $C(1)A_0$, e impomos que ela seja triangular inferior:
+
+$$
+C(1)A_0 = \begin{pmatrix} \theta_{11} & 0 \\ \theta_{21} & \theta_{22} \end{pmatrix}
+= \operatorname{chol}\!\big(C(1)\,\Omega\,C(1)'\big)
+\quad\Rightarrow\quad A_0 = C(1)^{-1}\operatorname{chol}\!\big(C(1)\,\Omega\,C(1)'\big).
+$$
+
+O zero na posição (1,2) diz que o 2º choque (demanda) não tem efeito acumulado sobre
+$\Delta y$, isto é, sobre o nível do PNB. No artigo a ordem dos choques é
+$(e^d, e^s)$; aqui a ordem é $(e^s, e^d)$, o que só muda a posição do zero.
+O sinal é normalizado para que os dois choques aumentem o produto.
+
+```{r funcoes}
+# VAR(p) por MQO, com constante
+estimar_var <- function(X, p) {
+  T <- nrow(X); n <- ncol(X)
+  Y <- X[(p + 1):T, , drop = FALSE]
+  Z <- cbind(1, do.call(cbind, lapply(1:p, function(i) X[(p + 1 - i):(T - i), ])))
+  B <- solve(crossprod(Z), crossprod(Z, Y))
+  v <- Y - Z %*% B
+  Phi <- lapply(1:p, function(i) t(B[1 + (i - 1) * n + 1:n, ]))
+  list(B = B, Phi = Phi, c = B[1, ], resid = v,
+       Omega = crossprod(v) / (nrow(Y) - ncol(Z)), p = p, X = X)
+}
+
+# Coeficientes de média móvel C_0, ..., C_H
+media_movel <- function(Phi, H) {
+  n <- nrow(Phi[[1]]); p <- length(Phi)
+  C <- vector("list", H + 1); C[[1]] <- diag(n)
+  for (h in 1:H) {
+    C[[h + 1]] <- matrix(0, n, n)
+    for (i in 1:min(h, p)) C[[h + 1]] <- C[[h + 1]] + Phi[[i]] %*% C[[h + 1 - i]]
+  }
+  C
+}
+
+# Identificação de Blanchard e Quah
+identificar_bq <- function(Phi, Omega) {
+  C1 <- solve(diag(nrow(Omega)) - Reduce(`+`, Phi))
+  A0 <- solve(C1) %*% t(chol(C1 %*% Omega %*% t(C1)))
+  if (A0[1, 2] < 0) A0[, 2] <- -A0[, 2]     # demanda aumenta o produto no impacto
+  dimnames(A0) <- list(c("dy", "u"), c("oferta", "demanda"))
+  A0
+}
+
+# Respostas a impulso: nível do produto (soma de dy) e desemprego
+respostas <- function(Phi, A0, H) {
+  A <- lapply(media_movel(Phi, H), function(C) C %*% A0)
+  dy <- t(sapply(A, function(a) a[1, ]))
+  u  <- t(sapply(A, function(a) a[2, ]))
+  list(y = apply(dy, 2, cumsum), u = u)
+}
+
+# Decomposição da variância: % devida à demanda no erro de previsão k passos à frente
+fevd_demanda <- function(irf, horizontes = c(1, 2, 3, 4, 8, 12, 40)) {
+  parte <- function(m, k) 100 * sum(m[1:k, "demanda"]^2) / sum(m[1:k, ]^2)
+  data.frame(horizonte = horizontes,
+             produto    = sapply(horizontes, function(k) parte(irf$y, k)),
+             desemprego = sapply(horizontes, function(k) parte(irf$u, k)))
+}
+
+# Tudo de uma vez para uma amostra
+rodar <- function(X, p = params$p, H = params$horizonte) {
+  m  <- estimar_var(X, p)
+  A0 <- identificar_bq(m$Phi, m$Omega)
+  irf <- respostas(m$Phi, A0, H)
+  list(modelo = m, A0 = A0, irf = irf, fevd = fevd_demanda(irf))
+}
+```
+
+# Estimação
+
+VAR com 8 defasagens. Com dados a partir de 1948:2, a amostra efetiva é 1950:2 a 1987:4,
+como no artigo.
+
+```{r estimar}
+res <- lapply(casos, rodar)
+base <- res$base
+
+round(base$modelo$Omega, 4)          # Omega
+round(base$A0, 4)                    # A0 identificada
+C1 <- solve(diag(2) - Reduce(`+`, base$modelo$Phi))
+round(C1 %*% base$A0, 4)             # efeitos de longo prazo: zero em (1, 2)
+```
+
+# Bootstrap
+
+Como no artigo (nota 9): 1000 pseudo-histórias, reamostrando com reposição os resíduos
+do VAR. As bandas ficam a uma distância da estimativa pontual igual à raiz do desvio
+quadrático médio **em cada direção**, por isso são assimétricas.
+
+```{r bootstrap}
+simular <- function(m) {
+  X <- m$X; p <- m$p; T <- nrow(X)
+  v <- m$resid[sample(nrow(m$resid), replace = TRUE), ]
+  Xs <- X
+  for (t in (p + 1):T) {
+    Xs[t, ] <- m$c + v[t - p, ]
+    for (i in 1:p) Xs[t, ] <- Xs[t, ] + m$Phi[[i]] %*% Xs[t - i, ]
+  }
+  Xs
+}
+
+bandas <- function(ponto, sorteios) {
+  dev <- sweep(sorteios, 2, ponto)
+  rmse <- function(x) if (length(x)) sqrt(mean(x^2)) else 0
+  list(sup = ponto + apply(dev, 2, function(d) rmse(d[d > 0])),
+       inf = ponto - apply(dev, 2, function(d) rmse(d[d < 0])))
+}
+
+boot_caso <- function(r, B = params$n_boot) {
+  sorteios <- replicate(B, {
+    rb <- rodar(simular(r$modelo))
+    c(rb$irf$y, rb$irf$u, rb$fevd$produto, rb$fevd$desemprego)
+  })
+  ponto <- c(r$irf$y, r$irf$u, r$fevd$produto, r$fevd$desemprego)
+  bandas(ponto, t(sorteios))
+}
+
+bs <- lapply(res, boot_caso)
+```
+
+# Respostas a impulso (Figuras 1 a 6)
+
+```{r figuras_irf, fig.height = 8}
+H <- params$horizonte; h <- 0:H
+fatia <- function(b, i) lapply(b, function(x) x[i])
+idx <- list(y_of = 1:(H + 1), y_de = (H + 2):(2 * H + 2),
+            u_of = (2 * H + 3):(3 * H + 3), u_de = (3 * H + 4):(4 * H + 4))
+
+par(mfrow = c(3, 2), mar = c(4, 4, 3, 1))
+plot(h, base$irf$y[, "demanda"], type = "l", lwd = 2, ylim = c(-0.6, 1.4),
+     xlab = "trimestres", ylab = "", main = "Fig. 1: resposta à demanda")
+lines(h, base$irf$u[, "demanda"], lty = 2, lwd = 2); abline(h = 0, col = "grey")
+legend("topright", c("produto", "desemprego"), lty = 1:2, bty = "n")
+plot(h, base$irf$y[, "oferta"], type = "l", lwd = 2, ylim = c(-0.6, 1.4),
+     xlab = "trimestres", ylab = "", main = "Fig. 2: resposta à oferta")
+lines(h, base$irf$u[, "oferta"], lty = 2, lwd = 2); abline(h = 0, col = "grey")
+
+painel <- function(ponto, b, titulo) {
+  plot(h, ponto, type = "l", lwd = 2, ylim = range(b), xlab = "trimestres",
+       ylab = "", main = titulo)
+  lines(h, b$sup, lty = 3); lines(h, b$inf, lty = 3); abline(h = 0, col = "grey")
+}
+painel(base$irf$y[, "demanda"], fatia(bs$base, idx$y_de), "Fig. 3: produto, demanda")
+painel(base$irf$y[, "oferta"],  fatia(bs$base, idx$y_of), "Fig. 4: produto, oferta")
+painel(base$irf$u[, "demanda"], fatia(bs$base, idx$u_de), "Fig. 5: desemprego, demanda")
+painel(base$irf$u[, "oferta"],  fatia(bs$base, idx$u_of), "Fig. 6: desemprego, oferta")
+```
+
+O artigo descreve (seção IV): demanda com efeito em corcova, pico em 2 a 4 trimestres e
+quase nulo após 3 a 5 anos; oferta com pico no produto em torno do 8º trimestre, cerca de
+8 vezes o efeito inicial; desemprego sobe levemente no impacto de um choque de oferta.
+
+```{r resumo_irf}
+data.frame(
+  medida = c("pico do produto após demanda (trimestre)",
+             "pico do produto após oferta (trimestre)",
+             "pico / impacto do produto após oferta",
+             "desemprego no impacto da oferta",
+             "Okun na demanda (pico produto / pico desemprego)",
+             "Okun na oferta (pico produto / pico desemprego)"),
+  valor = round(c(which.max(base$irf$y[, "demanda"]) - 1,
+                  which.max(base$irf$y[, "oferta"]) - 1,
+                  max(base$irf$y[, "oferta"]) / base$irf$y[1, "oferta"],
+                  base$irf$u[1, "oferta"],
+                  -max(base$irf$y[, "demanda"]) / min(base$irf$u[, "demanda"]),
+                  -max(base$irf$y[, "oferta"]) / min(base$irf$u[, "oferta"])), 2))
+```
+
+# Decomposição da variância (Tabelas 2, 2A, 2B e 2C)
+
+Percentual da variância do erro de previsão devido à demanda. Entre parênteses, as
+bandas do bootstrap. Ao lado, os números publicados.
+
+```{r tabelas_fevd}
+artigo <- list(
+  base = list(y = c(99.0, 99.6, 99.0, 97.9, 81.7, 67.6, 39.3),
+              u = c(51.9, 63.9, 73.8, 80.2, 87.3, 86.2, 85.6)),
+  A    = list(y = c(83.8, 87.5, 83.4, 78.9, 52.5, 37.8, 18.7),
+              u = c(79.7, 88.2, 93.5, 95.7, 88.9, 79.7, 75.9)),
+  B    = list(y = c(99.3, 99.7, 99.4, 98.6, 86.3, 75.5, 50.4),
+              u = c(50.7, 63.2, 73.4, 80.0, 88.4, 88.9, 90.0)),
+  C    = list(y = c(45.2, 50.2, 44.2, 38.9, 19.6, 12.9, 5.2),
+              u = c(99.8, 98.3, 92.7, 85.9, 60.5, 47.6, 40.5)))
+
+titulos <- c(base = "Tabela 2: quebra no crescimento em 1973/74; tendência removida do desemprego",
+             A = "Tabela 2A: sem quebra; tendência removida do desemprego",
+             B = "Tabela 2B: quebra no crescimento; desemprego sem remover tendência",
+             C = "Tabela 2C: sem quebra; desemprego sem remover tendência")
+
+nh <- 7; ini <- 4 * (H + 1)
+for (k in names(res)) {
+  f <- res[[k]]$fevd; b <- bs[[k]]
+  faixa <- function(j) sprintf("(%.1f, %.1f)", b$inf[ini + j], b$sup[ini + j])
+  tab <- data.frame(
+    horizonte = f$horizonte,
+    produto = round(f$produto, 1), banda_y = faixa(1:nh), artigo_y = artigo[[k]]$y,
+    desemprego = round(f$desemprego, 1), banda_u = faixa(nh + 1:nh), artigo_u = artigo[[k]]$u)
+  print(knitr::kable(tab, caption = titulos[k]))
+}
+```
+
+# Decomposição histórica (Figuras 7 a 10 e Tabela 1)
+
+Choques estruturais $e_t = A_0^{-1} v_t$. O componente de demanda de cada série é o
+caminho que ela teria só com os choques de demanda (e o de oferta, só com os de oferta).
+Os dados originais vêm sem o nível do PNB, então as Figuras 7 e 9 aparecem como desvios
+(o artigo mostra o log do PNB e a taxa de desemprego em nível).
+
+```{r historica, fig.height = 7}
+m <- base$modelo; A0 <- base$A0
+e <- t(solve(A0) %*% t(m$resid))
+colnames(e) <- c("oferta", "demanda")
+tri_ef <- datas[(m$p + 1):length(datas)]
+N <- nrow(e)
+A <- lapply(media_movel(m$Phi, N - 1), function(C) C %*% A0)
+
+componente <- function(choque, linha) {
+  sapply(1:N, function(t) sum(sapply(0:(t - 1), function(j) A[[j + 1]][linha, choque] * e[t - j, choque])))
+}
+y_dem <- cumsum(componente("demanda", 1)) / 100   # log do produto
+u_dem <- componente("demanda", 2)
+y_obs <- cumsum(dy_bruto[(m$p + 1):length(dy_bruto)]) / 100
+u_obs <- casos$base[(m$p + 1):nrow(casos$base), "u"]
+
+tempo <- seq(1950.25, by = 0.25, length.out = N)
+picos <- c(1953.25, 1957.5, 1960.25, 1969.75, 1973.75, 1980, 1981.5)
+vales <- c(1954.25, 1958.25, 1961, 1970.75, 1975, 1980.5, 1982.75)
+nber <- function() { abline(v = picos, col = "red", lty = 3); abline(v = vales, col = "blue", lty = 3) }
+
+par(mfrow = c(2, 2), mar = c(3, 4, 3, 1))
+plot(tempo, y_obs - y_dem, type = "l", main = "Fig. 7: produto sem demanda (log, desvio)", xlab = "", ylab = ""); nber()
+plot(tempo, y_dem, type = "l", main = "Fig. 8: produto devido à demanda", xlab = "", ylab = ""); abline(h = 0); nber()
+plot(tempo, u_obs - u_dem, type = "l", main = "Fig. 9: desemprego sem demanda (desvio)", xlab = "", ylab = ""); nber()
+plot(tempo, u_dem, type = "l", main = "Fig. 10: desemprego devido à demanda", xlab = "", ylab = ""); abline(h = 0); nber()
+```
+
+Linhas vermelhas: picos do NBER; azuis: vales.
+
+```{r tabela1}
+trims <- c("1973Q3", "1973Q4", "1974Q1", "1974Q2", "1974Q3", "1974Q4", "1975Q1",
+           "1979Q1", "1979Q2", "1979Q3", "1979Q4", "1980Q1", "1980Q2")
+art_d <- c(-0.8, 0.3, -0.7, 0.5, -1.8, -0.7, -1.5, -0.5, -0.4, 0.7, -0.8, 0.2, -3.2)
+art_s <- c(-1.9, -0.4, -0.0, -1.5, -1.0, 1.1, 2.8, -0.3, -1.7, 0.6, 0.2, 2.0, 1.9)
+knitr::kable(data.frame(trimestre = trims,
+                        demanda = round(e[match(trims, tri_ef), "demanda"], 1), artigo_demanda = art_d,
+                        oferta  = round(e[match(trims, tri_ef), "oferta"], 1),  artigo_oferta = art_s),
+             caption = "Tabela 1: choques de demanda e oferta (desvio-padrão = 1)")
+```
+
+# Conferência com o pacote `vars`
+
+```{r conferencia_vars}
+if (requireNamespace("vars", quietly = TRUE)) {
+  v  <- vars::VAR(casos$base, p = params$p, type = "const")
+  bq <- vars::BQ(v)
+  print(round(bq$B, 4))        # deve coincidir com A0 (a menos do sinal das colunas)
+} else {
+  message("Pacote vars não instalado: conferência pulada.")
+}
+```
+
+# Ambiente
+
+```{r sessao}
+sessionInfo()
+```
